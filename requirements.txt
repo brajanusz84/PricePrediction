@@ -1,3 +1,34 @@
-requests>=2.31.0
-websockets>=11.0.3
-asyncio-mqtt>=0.16.1
+# Whale Hunter Bot - Requirements
+# Core dependencies for improved version
+
+# Data processing
+numpy>=1.21.0
+pandas>=1.3.0
+
+# Async and networking
+aiohttp>=3.8.0
+asyncio-mqtt>=0.11.0
+
+# Official exchange APIs (instead of non-existent bybit_v5_rocket_plus)
+pybit>=5.1.0              # Official Bybit API client
+python-binance>=1.0.16    # Official Binance API client
+
+# Scientific computing (only if using Numba optimization)
+numba>=0.56.0             # Optional - for heavy computations only
+
+# Utilities
+python-dotenv>=0.19.0     # For environment variables
+pydantic>=1.8.0           # Data validation
+loguru>=0.6.0             # Better logging (alternative)
+
+# Testing (development)
+pytest>=6.2.0
+pytest-asyncio>=0.18.0
+
+# Monitoring and alerting (optional)
+prometheus-client>=0.12.0
+psutil>=5.8.0
+
+# Configuration management
+pyyaml>=6.0
+configparser>=5.0.0
