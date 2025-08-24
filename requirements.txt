@@ -1,0 +1,44 @@
+# Whale Hunter Bot - Optimized Multi-Loop Version
+# All dependencies now ACTIVELY USED in the code
+
+# Core data processing (ACTIVELY USED)
+numpy>=1.21.0              # Numba arrays, mathematical operations
+pandas>=1.3.0              # Technical indicators, volume analysis, pattern detection
+
+# Async and concurrency (ACTIVELY USED) 
+asyncio>=3.4.0             # Multiple async loops
+aiohttp>=3.8.0             # HTTP client for APIs
+
+# High-performance computing (ACTIVELY USED)
+numba>=0.56.0              # @njit with prange for parallel processing
+
+# Threading and multiprocessing (ACTIVELY USED)
+# concurrent.futures         # Built-in - ThreadPoolExecutor for CPU tasks
+# threading                  # Built-in - Thread management  
+# queue                      # Built-in - Thread-safe queues
+
+# Date and time utilities (ACTIVELY USED)
+# datetime                   # Built-in - Time management, restrictions
+# json                       # Built-in - Metadata serialization
+
+# System monitoring (ACTIVELY USED)
+psutil>=5.8.0              # CPU, memory monitoring in risk manager
+
+# Official exchange APIs (when replacing simulated data)
+pybit>=5.1.0              # Official Bybit API client
+python-binance>=1.0.16    # Official Binance API client
+
+# Data validation and configuration
+pydantic>=1.8.0           # Data validation
+python-dotenv>=0.19.0     # Environment variables
+
+# Enhanced logging
+loguru>=0.6.0             # Alternative to built-in logging
+
+# Development and testing
+pytest>=6.2.0
+pytest-asyncio>=0.18.0
+
+# Optional monitoring
+prometheus-client>=0.12.0  # Metrics collection
+pyyaml>=6.0               # Configuration files
