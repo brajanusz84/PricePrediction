@@ -19,6 +19,8 @@ try:
 except Exception:  # pragma: no cover
 	orjson = None  # type: ignore
 
+import requests
+
 # ==============================================================================
 # LOGGER
 # ==============================================================================
@@ -56,9 +58,20 @@ class WhaleHunterConfig:
 	max_account_risk_usd: float = 1_000.0
 	rebalance_minutes: int = 60
 	order_slippage_bp: float = 5.0
+	# tp/sl
+	tp1_pct: float = 0.5
+	tp1_size: float = 0.5
+	tp2_pct: float = 1.0
+	sl_pct: float = 0.5
+	trail_start_pct: float = 1.0
+	trail_step_pct: float = 0.25
 	# exchange / auth
 	api_key: str = ""
 	api_secret: str = ""
+	# telegram
+	enable_telegram: bool = False
+	telegram_token: str = ""
+	telegram_chat_id: str = ""
 
 	@staticmethod
 	def _get_env_float(name: str, default: float) -> float:
@@ -105,8 +118,17 @@ class WhaleHunterConfig:
 			max_account_risk_usd=cls._get_env_float("MAX_ACCOUNT_RISK_USD", 1_000.0),
 			rebalance_minutes=cls._get_env_int("REBALANCE_MINUTES", 60),
 			order_slippage_bp=cls._get_env_float("ORDER_SLIPPAGE_BP", 5.0),
+			tp1_pct=cls._get_env_float("TP1_PCT", 0.5),
+			tp1_size=cls._get_env_float("TP1_SIZE", 0.5),
+			tp2_pct=cls._get_env_float("TP2_PCT", 1.0),
+			sl_pct=cls._get_env_float("SL_PCT", 0.5),
+			trail_start_pct=cls._get_env_float("TRAIL_START_PCT", 1.0),
+			trail_step_pct=cls._get_env_float("TRAIL_STEP_PCT", 0.25),
 			api_key=os.getenv("API_KEY", ""),
 			api_secret=os.getenv("API_SECRET", ""),
+			enable_telegram=cls._get_env_bool("ENABLE_TELEGRAM", False),
+			telegram_token=os.getenv("TELEGRAM_TOKEN", ""),
+			telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID", ""),
 		)
 
 # ==============================================================================
@@ -237,6 +259,35 @@ class CandleBuffers:
 		)
 
 # ==============================================================================
+# TELEGRAM
+# ==============================================================================
+
+class TelegramClient:
+	"""Minimal Telegram sender and command listener via HTTP API."""
+	def __init__(self, token: str, chat_id: str) -> None:
+		self.token = token
+		self.chat_id = chat_id
+		self.base = f"https://api.telegram.org/bot{self.token}"
+		self.offset = 0
+
+	def send(self, text: str) -> None:
+		try:
+			requests.post(f"{self.base}/sendMessage", json={"chat_id": self.chat_id, "text": text}, timeout=5)
+		except Exception:
+			pass
+
+	def get_updates(self) -> List[Dict[str, Any]]:
+		try:
+			r = requests.get(f"{self.base}/getUpdates", params={"timeout": 0, "offset": self.offset+1}, timeout=5)
+			data = r.json()
+			updates = data.get("result", [])
+			if updates:
+				self.offset = updates[-1]["update_id"]
+			return updates
+		except Exception:
+			return []
+
+# ==============================================================================
 # CORE BOT
 # ==============================================================================
 
@@ -248,6 +299,8 @@ class WhaleHunter:
 	- signal_loop: computes indicators and forms trade intents
 	- risk_loop: validates balance, leverage, and position limits
 	- order_loop: places/closes orders based on intents and risk approval
+	- positions_manager_loop: manages TP/SL/trailing and partial exits
+	- telegram_loop: listens for emergency stop and sends alerts
 	- heartbeat_loop: liveness/metrics
 	"""
 	def __init__(self, config: WhaleHunterConfig) -> None:
@@ -268,48 +321,87 @@ class WhaleHunter:
 		self.last_indicator_ts_ms: Dict[str, int] = defaultdict(int)
 		self.selected_symbols: List[str] = list(self.cfg.symbols)
 		self.open_positions: Dict[str, Dict[str, Any]] = {}
-		self.trade_intents: asyncio.Queue = asyncio.Queue(maxsize=100)
-		self.order_queue: asyncio.Queue = asyncio.Queue(maxsize=100)
+		self.trade_intents: asyncio.Queue = asyncio.Queue(maxsize=200)
+		self.order_queue: asyncio.Queue = asyncio.Queue(maxsize=200)
+		self.emergency_stop: bool = False
 
 		self.rocket = None
 		if BybitRocket is not None:
 			self.rocket = BybitRocket(api_key=self.cfg.api_key, api_secret=self.cfg.api_secret)
 
+		self.telegram: Optional[TelegramClient] = None
+		if self.cfg.enable_telegram and self.cfg.telegram_token and self.cfg.telegram_chat_id:
+			self.telegram = TelegramClient(self.cfg.telegram_token, self.cfg.telegram_chat_id)
+
 	async def start(self) -> None:
 		if self.rocket is None:
 			logger.warning("BybitRocket not available; offline mode (simulation)")
+		else:
+			# Try to subscribe to trades with callback if available
+			try:
+				if hasattr(self.rocket, "subscribe_trades"):
+					self.rocket.subscribe_trades(self.cfg.symbols, callback=self._ws_trade_callback)  # type: ignore[attr-defined]
+					logger.info("Subscribed to trade streams")
+			except Exception as e:
+				logger.warning(f"subscribe_trades failed: {e}")
 		# Start independent loops
 		asyncio.create_task(self.market_selector_loop())
 		asyncio.create_task(self.signal_loop())
 		asyncio.create_task(self.risk_loop())
 		asyncio.create_task(self.order_loop())
+		asyncio.create_task(self.positions_manager_loop())
 		asyncio.create_task(self.heartbeat_loop())
+		if self.telegram is not None:
+			asyncio.create_task(self.telegram_loop())
 		logger.info("WhaleHunter started")
 
+	def _ws_trade_callback(self, trade: Dict[str, Any]) -> None:
+		"""Callback adapter for BybitRocket trade stream."""
+		try:
+			symbol = trade.get("symbol") or trade.get("s") or ""
+			price = float(trade.get("price") or trade.get("p") or 0.0)
+			qty = float(trade.get("qty") or trade.get("q") or 0.0)
+			side = trade.get("side") or trade.get("m") or "Buy"
+			ts = int(trade.get("ts") or trade.get("T") or int(time.time() * 1000))
+			asyncio.create_task(self.on_trade(symbol, price, qty, side, ts))
+		except Exception as e:
+			logger.debug(f"_ws_trade_callback parse error: {e}")
+
 	async def market_selector_loop(self) -> None:
-		"""Selects fresh/active markets periodically using simple heuristics.
-		If exchange client is missing, keeps existing list.
-		"""
+		"""Selects fresh/active markets periodically using scoring heuristics."""
 		while True:
 			try:
 				if self.rocket is None:
 					await asyncio.sleep(self.cfg.rebalance_minutes * 60)
 					continue
-				# Fetch tickers via blocking call; run in thread to avoid blocking loop
 				def _fetch():
-					return self.rocket.get_tickers()  # type: ignore[attr-defined]
+					return self.rocket.get_tickers()
 				tickers = await asyncio.to_thread(_fetch)
-				candidates = []
+				candidates: List[Tuple[str, float]] = []
 				for t in tickers:
-					# Expected fields: symbol, quoteVolume, count, priceChangePercent, listAgeDays, spreadBp
-					qv = float(t.get("quoteVolume", 0.0))
-					cnt = float(t.get("count", 0.0))
-					spread = float(t.get("spreadBp", 9999.0))
-					age = float(t.get("listAgeDays", 0.0))
-					if 14.0 <= age <= 180.0 and spread < 15.0:
-						candidates.append((t.get("symbol", ""), qv, cnt))
-				candidates.sort(key=lambda x: (x[1], x[2]), reverse=True)
-				new_symbols = [s for s, _, _ in candidates[:20]]
+					s = t.get("symbol", "")
+					if not s:
+						continue
+					turnover = float(t.get("turnover24h", t.get("quoteVolume", 0.0)))
+					bid = float(t.get("bid1Price", t.get("bidPrice", 0.0)))
+					ask = float(t.get("ask1Price", t.get("askPrice", 0.0)))
+					spread_pct = ((ask - bid) / bid * 100.0) if bid > 0 and ask > 0 else 9999.0
+					# simple volatility proxy if provided
+					price24hPcnt = abs(float(t.get("price24hPcnt", 0.0)))
+					# scoring inspired by snippet
+					volume_score = min(1.0, turnover / 100_000_000)
+					if price24hPcnt < 2.0:
+						volatility_score = price24hPcnt / 2.0
+					elif price24hPcnt <= 8.0:
+						volatility_score = 1.0
+					else:
+						volatility_score = max(0.0, 1.0 - (price24hPcnt - 8.0) / 7.0)
+					spread_score = max(0.0, (0.2 - spread_pct) / 0.2)
+					trading_score = 0.3 * volume_score + 0.25 * volatility_score + 0.2 * spread_score + 0.25 * 0.5
+					if turnover >= 10_000_000 and spread_pct <= 0.1:
+						candidates.append((s, trading_score))
+				candidates.sort(key=lambda x: x[1], reverse=True)
+				new_symbols = [s for s, score in candidates[:min(20, len(candidates))]]
 				if new_symbols:
 					self.selected_symbols = new_symbols
 					logger.info(f"Selected symbols: {','.join(self.selected_symbols[:10])} ...")
@@ -322,6 +414,8 @@ class WhaleHunter:
 		"""Computes indicators and enqueues trade intents based on filters and whale flow."""
 		while True:
 			try:
+				if self.emergency_stop:
+					await asyncio.sleep(1.0); continue
 				now_ms = int(time.time() * 1000)
 				for symbol in list(self.selected_symbols):
 					inds = self.indicators(symbol)
@@ -344,7 +438,6 @@ class WhaleHunter:
 				await asyncio.sleep(1.0)
 
 	def _whale_bias(self, symbol: str) -> int:
-		"""Returns +1 if recent whales mostly buys, -1 if sells, 0 otherwise."""
 		buf = self.trade_buffers.get(symbol)
 		if not buf or len(buf) < 5:
 			return 0
@@ -364,6 +457,8 @@ class WhaleHunter:
 		while True:
 			try:
 				intent = await self.trade_intents.get()
+				if self.emergency_stop:
+					continue
 				symbol = intent["symbol"]
 				side = intent["side"]
 				if len(self.open_positions) >= self.cfg.max_concurrent_positions:
@@ -389,20 +484,91 @@ class WhaleHunter:
 		while True:
 			try:
 				order = await self.order_queue.get()
+				if self.emergency_stop:
+					continue
 				if self.rocket is None:
 					self._record_position_sim(order)
+					if self.telegram: self.telegram.send(f"SIM OPEN {order['symbol']} {order['side']} qty={order['qty']:.4f}")
 					continue
 				pre_balance = await self._get_balance_usd()
 				if pre_balance <= 0:
 					continue
-				# place order (market with slippage guard handled by exchange)
 				resp = await asyncio.to_thread(self.rocket.place_order, order["symbol"], order["side"], order["qty"], "market")  # type: ignore[attr-defined]
 				self._record_position_live(order, resp)
+				if self.telegram: self.telegram.send(f"OPEN {order['symbol']} {order['side']} qty={order['qty']:.4f}")
 				post_balance = await self._get_balance_usd()
 				if post_balance < 0:
 					logger.warning("Post-trade balance anomaly detected")
 			except Exception as e:
 				logger.warning(f"order_loop error: {e}")
+
+	async def positions_manager_loop(self) -> None:
+		"""Manages TP/SL partials and dynamic trailing for open positions."""
+		while True:
+			try:
+				if not self.open_positions:
+					await asyncio.sleep(1.0); continue
+				for symbol, pos in list(self.open_positions.items()):
+					price = self._last_price(symbol)
+					if price <= 0:
+						continue
+					entry = pos["entry"]; side = pos["side"]; qty = pos["qty"]
+					dir_mult = 1.0 if side == "BUY" else -1.0
+					pnl_pct = (price - entry) / entry * 100.0 * dir_mult
+					# SL
+					if pnl_pct <= -self.cfg.sl_pct:
+						await self._close_position(symbol, qty, reason="SL")
+						continue
+					# TP1 partial
+					if not pos.get("tp1_done") and pnl_pct >= self.cfg.tp1_pct:
+						pt_qty = qty * self.cfg.tp1_size
+						await self._close_position(symbol, pt_qty, reason="TP1")
+						pos["qty"] = max(0.0, qty - pt_qty)
+						pos["tp1_done"] = True
+						pos["trail_anchor"] = price
+						continue
+					# TP2
+					if pos.get("tp1_done") and pnl_pct >= self.cfg.tp2_pct:
+						await self._close_position(symbol, pos["qty"], reason="TP2")
+						continue
+					# Trailing after start
+					if pos.get("tp1_done") and pnl_pct >= self.cfg.trail_start_pct:
+						anchor = pos.get("trail_anchor", entry)
+						if dir_mult > 0 and price > anchor*(1.0 + self.cfg.trail_step_pct/100.0):
+							pos["trail_anchor"] = price
+						elif dir_mult < 0 and price < anchor*(1.0 - self.cfg.trail_step_pct/100.0):
+							pos["trail_anchor"] = price
+						# dynamic trailing SL at anchor - trail_step
+						trail_sl = pos["trail_anchor"] * (1.0 - self.cfg.trail_step_pct/100.0 * dir_mult)
+						if (dir_mult > 0 and price < trail_sl) or (dir_mult < 0 and price > trail_sl):
+							await self._close_position(symbol, pos["qty"], reason="TRAIL_SL")
+			except Exception as e:
+				logger.warning(f"positions_manager_loop error: {e}")
+			finally:
+				await asyncio.sleep(1.0)
+
+	async def telegram_loop(self) -> None:
+		"""Polls Telegram for emergency commands and sends periodic status."""
+		if self.telegram is None:
+			return
+		while True:
+			try:
+				updates = self.telegram.get_updates()
+				for u in updates:
+					msg = u.get("message", {}).get("text", "")
+					if not msg:
+						continue
+					m = msg.strip().lower()
+					if m == "/stop" or m == "stop":
+						self.emergency_stop = True
+						self.telegram.send("Emergency STOP engaged")
+					elif m == "/start" or m == "start":
+						self.emergency_stop = False
+						self.telegram.send("Emergency STOP released")
+			except Exception:
+				pass
+			finally:
+				await asyncio.sleep(2.0)
 
 	async def heartbeat_loop(self) -> None:
 		while True:
@@ -412,12 +578,15 @@ class WhaleHunter:
 					"positions": len(self.open_positions),
 					"intents_q": self.trade_intents.qsize(),
 					"orders_q": self.order_queue.qsize(),
+					"emergency": self.emergency_stop,
 				}
 				logger.info(f"HB {stats}")
+				if self.telegram:
+					self.telegram.send(f"HB {stats}")
 			except Exception as e:
 				logger.warning(f"heartbeat error: {e}")
 			finally:
-				await asyncio.sleep(15.0)
+				await asyncio.sleep(60.0)
 
 	async def on_trade(self, symbol: str, price: float, qty: float, side: str, ts_ms: int) -> None:
 		"""Ingest trade, update adaptive threshold, detect whales, and update candles."""
@@ -435,13 +604,13 @@ class WhaleHunter:
 		await self._aggregate_1m(symbol, price, qty, ts_ms)
 
 	async def _handle_whale(self, symbol: str, price: float, qty: float, notional: float, side: str, ts_ms: int, threshold: float) -> None:
-		payload = {
-			"t": ts_ms, "symbol": symbol, "price": price, "qty": qty, "notional": notional,
-			"side": side, "threshold": threshold, "mu": self.mu[symbol], "sigma": self.sigma[symbol],
-		}
+		payload = {"t": ts_ms, "symbol": symbol, "price": price, "qty": qty, "notional": notional,
+			"side": side, "threshold": threshold, "mu": self.mu[symbol], "sigma": self.sigma[symbol]}
 		if self.cfg.enable_alerts and orjson is not None:
 			_ = orjson.dumps(payload)
 		logger.info(f"WHALE {symbol}: {notional:.0f} >= {threshold:.0f} | {side}")
+		if self.telegram:
+			self.telegram.send(f"WHALE {symbol} {side} {notional:.0f} >= {threshold:.0f}")
 
 	async def _aggregate_1m(self, symbol: str, price: float, qty: float, ts_ms: int) -> None:
 		bucket = (ts_ms // 1000) // self.cfg.candle_seconds
@@ -517,6 +686,28 @@ class WhaleHunter:
 			return float(buf[-1][1])
 		return 0.0
 
+	async def _close_position(self, symbol: str, qty: float, reason: str) -> None:
+		pos = self.open_positions.get(symbol)
+		if not pos or qty <= 0:
+			return
+		side = "SELL" if pos["side"] == "BUY" else "BUY"
+		if self.rocket is None:
+			pos_qty = pos.get("qty", 0.0)
+			pos["qty"] = max(0.0, pos_qty - qty)
+			if pos["qty"] == 0.0:
+				self.open_positions.pop(symbol, None)
+			if self.telegram: self.telegram.send(f"SIM CLOSE {symbol} {reason} qty={qty:.4f}")
+			return
+		try:
+			resp = await asyncio.to_thread(self.rocket.place_order, symbol, side, qty, "market")  # type: ignore[attr-defined]
+			pos_qty = pos.get("qty", 0.0)
+			pos["qty"] = max(0.0, pos_qty - qty)
+			if pos["qty"] == 0.0:
+				self.open_positions.pop(symbol, None)
+			if self.telegram: self.telegram.send(f"CLOSE {symbol} {reason} qty={qty:.4f}")
+		except Exception as e:
+			logger.warning(f"close_position error {symbol}: {e}")
+
 	async def _enqueue_intent(self, intent: Dict[str, Any]) -> None:
 		try:
 			self.trade_intents.put_nowait(intent)
@@ -527,7 +718,6 @@ class WhaleHunter:
 		try:
 			if self.rocket is None:
 				return 10000.0
-				# Blocking call via thread; expects rocket.get_balance_usd()
 				def _fetch():
 					return float(self.rocket.get_balance_usd())  # type: ignore[attr-defined]
 				return await asyncio.to_thread(_fetch)
@@ -547,25 +737,12 @@ class WhaleHunter:
 			return False
 
 	def _record_position_sim(self, order: Dict[str, Any]) -> None:
-		pos = {
-			"symbol": order["symbol"],
-			"side": order["side"],
-			"qty": order["qty"],
-			"entry": order["price"],
-			"ts": order["ts"],
-		}
+		pos = {"symbol": order["symbol"], "side": order["side"], "qty": order["qty"], "entry": order["price"], "ts": order["ts"]}
 		self.open_positions[order["symbol"]] = pos
 		logger.info(f"SIM position opened: {pos}")
 
 	def _record_position_live(self, order: Dict[str, Any], resp: Any) -> None:
-		pos = {
-			"symbol": order["symbol"],
-			"side": order["side"],
-			"qty": order["qty"],
-			"entry": order["price"],
-			"ts": order["ts"],
-			"order_id": getattr(resp, "order_id", None),
-		}
+		pos = {"symbol": order["symbol"], "side": order["side"], "qty": order["qty"], "entry": order["price"], "ts": order["ts"], "order_id": getattr(resp, "order_id", None)}
 		self.open_positions[order["symbol"]] = pos
 		logger.info(f"LIVE position opened: {pos}")
 
@@ -577,7 +754,7 @@ async def main() -> None:
 	cfg = WhaleHunterConfig.from_env(["BTCUSDT", "ETHUSDT"]) 
 	bot = WhaleHunter(cfg)
 	await bot.start()
-	# simulate trades in offline mode for bootstrapping
+	# simulate trades in offline mode for bootstrapping if no WS
 	start_ts = int(time.time() * 1000)
 	for i in range(400):
 		price = 60_000.0 + np.random.randn() * 50.0
@@ -588,7 +765,6 @@ async def main() -> None:
 	await asyncio.sleep(2.0)
 	ind = bot.indicators("BTCUSDT")
 	logger.info(f"Indicators snapshot: {ind}")
-	# keep running loops
 	while True:
 		await asyncio.sleep(60)
 
